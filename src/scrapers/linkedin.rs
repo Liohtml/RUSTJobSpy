@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use reqwest::Client;
+use rquest::Client;
+use rquest_util::Emulation;
 use scraper::{Html, Selector};
 use std::collections::HashSet;
 use tracing::warn;
@@ -23,6 +24,7 @@ pub struct LinkedInScraper {
 impl LinkedInScraper {
     pub fn new(proxies: Vec<String>) -> Self {
         let client = Client::builder()
+            .emulation(Emulation::Chrome134)
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_default();

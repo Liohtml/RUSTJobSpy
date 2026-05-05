@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use reqwest::Client;
+use rquest::Client;
+use rquest_util::Emulation;
 use serde_json::Value;
 use std::collections::HashSet;
 use tracing::warn;
@@ -23,6 +24,7 @@ pub struct ZipRecruiterScraper {
 impl ZipRecruiterScraper {
     pub fn new(proxies: Vec<String>) -> Self {
         let client = Client::builder()
+            .emulation(Emulation::Firefox136)
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_default();

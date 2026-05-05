@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use reqwest::Client;
+use rquest::Client;
+use rquest_util::Emulation;
 use scraper::{Html, Selector};
 use std::collections::HashSet;
 use tracing::{info, warn};
@@ -19,6 +20,7 @@ pub struct IndeedScraper {
 impl IndeedScraper {
     pub fn new(proxies: Vec<String>) -> Self {
         let client = Client::builder()
+            .emulation(Emulation::Chrome136)
             .timeout(std::time::Duration::from_secs(30))
             .cookie_store(true)
             .build()

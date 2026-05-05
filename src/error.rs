@@ -29,7 +29,7 @@ pub enum JobSpyError {
     BDJobs(String),
 
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[from] rquest::Error),
 
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),

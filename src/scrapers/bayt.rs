@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use reqwest::Client;
+use rquest::Client;
+use rquest_util::Emulation;
 use scraper::{Html, Selector};
 use std::collections::HashSet;
 
@@ -18,6 +19,7 @@ pub struct BaytScraper {
 impl BaytScraper {
     pub fn new(proxies: Vec<String>) -> Self {
         let client = Client::builder()
+            .emulation(Emulation::Edge134)
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_default();

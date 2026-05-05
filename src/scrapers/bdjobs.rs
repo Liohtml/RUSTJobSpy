@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use reqwest::Client;
+use rquest::Client;
+use rquest_util::Emulation;
 use scraper::{Html, Selector};
 use std::collections::HashSet;
 use tracing::{info, warn};
@@ -19,8 +20,9 @@ pub struct BDJobsScraper {
 impl BDJobsScraper {
     pub fn new(proxies: Vec<String>) -> Self {
         let client = Client::builder()
+            .emulation(Emulation::Safari18)
             .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(rquest::redirect::Policy::limited(5))
             .build()
             .unwrap_or_default();
         Self { client, proxies }

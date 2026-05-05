@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use chrono::Utc;
-use reqwest::header::USER_AGENT;
-use reqwest::Client;
+use rquest::header::USER_AGENT;
+use rquest::Client;
+use rquest_util::Emulation;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use tracing::warn;
@@ -23,6 +24,7 @@ pub struct GlassdoorScraper {
 impl GlassdoorScraper {
     pub fn new(proxies: Vec<String>) -> Self {
         let client = Client::builder()
+            .emulation(Emulation::Chrome130)
             .cookie_store(true)
             .timeout(std::time::Duration::from_secs(30))
             .build()
