@@ -1,19 +1,14 @@
 use async_trait::async_trait;
-use chrono::NaiveDate;
 use reqwest::Client;
-use serde_json::{json, Value};
+use scraper::{Html, Selector};
 use std::collections::HashSet;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::error::{JobSpyError, Result};
 use crate::model::{
-    Compensation, CompensationInterval, Country, DescriptionFormat, JobPost, JobType, Location,
-    Site,
+    Compensation, CompensationInterval, Country, JobPost, JobType, Location, Site,
 };
 use crate::scraper_trait::{JobResponse, Scraper, ScraperInput};
-use crate::util::{extract_emails, extract_job_type, html_to_markdown, html_to_plain};
-
-const GRAPHQL_URL: &str = "https://apis.indeed.com/graphql";
 
 pub struct IndeedScraper {
     client: Client,
@@ -25,215 +20,246 @@ impl IndeedScraper {
     pub fn new(proxies: Vec<String>) -> Self {
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .cookie_store(true)
             .build()
             .unwrap_or_default();
         Self { client, proxies }
     }
 
-    fn job_type_code(jt: &JobType) -> Option<&'static str> {
+    fn job_type_param(jt: &JobType) -> Option<&'static str> {
         match jt {
-            JobType::FullTime => Some("CF3CP"),
-            JobType::PartTime => Some("75GKK"),
-            JobType::Contract => Some("NJXCK"),
-            JobType::Temporary => Some("MISAB"),
-            JobType::Internship => Some("VDTG7"),
+            JobType::FullTime => Some("fulltime"),
+            JobType::PartTime => Some("parttime"),
+            JobType::Contract => Some("contract"),
+            JobType::Temporary => Some("temporary"),
+            JobType::Internship => Some("internship"),
             _ => None,
         }
     }
 
-    fn build_query(
-        &self,
-        input: &ScraperInput,
-        cursor: Option<&str>,
-    ) -> Value {
-        let what = input.search_term.clone().unwrap_or_default();
-        let location = input.location.clone().unwrap_or_default();
+    fn build_url(&self, input: &ScraperInput, offset: u32, domain: &str) -> String {
+        let term = input.search_term.as_deref().unwrap_or("");
+        let location = input.location.as_deref().unwrap_or("");
 
-        let mut filters = Vec::new();
+        let base = if domain == "com" {
+            "https://www.indeed.com".to_string()
+        } else {
+            format!("https://{}.indeed.com", domain)
+        };
 
-        // Job type filter
+        let mut url = format!(
+            "{}/jobs?q={}&l={}&start={}&radius={}",
+            base,
+            urlencoding::encode(term),
+            urlencoding::encode(location),
+            offset,
+            input.distance
+        );
+
+        // Date filter: convert hours to days
+        if let Some(hours) = input.hours_old {
+            let days = (hours / 24).max(1);
+            url.push_str(&format!("&fromage={}", days));
+        }
+
+        // Job type
         if let Some(ref jt) = input.job_type {
-            if let Some(code) = Self::job_type_code(jt) {
-                filters.push(json!({
-                    "field": "jobType",
-                    "values": [code]
-                }));
+            if let Some(param) = Self::job_type_param(jt) {
+                url.push_str(&format!("&jt={}", param));
             }
         }
 
-        // Remote filter
+        // Remote
         if input.is_remote {
-            filters.push(json!({
-                "field": "remotejob",
-                "values": ["REMOTE"]
-            }));
+            url.push_str("&remotejob=032b3046-06a3-4876-8dfd-474eb5e7ed11");
         }
 
-        // Easy apply filter
+        // Easy apply
         if input.easy_apply == Some(true) {
-            filters.push(json!({
-                "field": "iaFlag",
-                "values": ["true"]
-            }));
+            url.push_str("&sc=0kf:attr(DSQF7)");
         }
 
-        // Hours old / date filter
-        if let Some(hours) = input.hours_old {
-            let days = (hours / 24).max(1);
-            filters.push(json!({
-                "field": "datePosted",
-                "values": [format!("{}", days)]
-            }));
-        }
-
-        let mut variables: Value = json!({
-            "what": what,
-            "location": {
-                "where": location,
-                "radius": input.distance
-            },
-            "limit": 20,
-            "sort": "DATE",
-            "filters": filters
-        });
-
-        if let Some(c) = cursor {
-            variables["cursor"] = json!(c);
-        }
-
-        json!({
-            "query": "query GetJobSearch($what: String, $location: LocationInput, $limit: Int, $cursor: String, $sort: SortInput, $filters: [FilterInput]) { jobSearch(what: $what, location: $location, limit: $limit, cursor: $cursor, sort: $sort, filters: $filters) { results { job { key title description { html } datePublished company { name companyReviewModel { ratingsModel { rating count } } } compensation { baseSalary { range { min max } unitText } currencyCode } location { city state country formatted } sourceId externalApplyUrl } } pageInfo { nextCursor } } }",
-            "variables": variables
-        })
+        url
     }
 
-    fn format_description(&self, html: &str, format: &DescriptionFormat) -> String {
-        match format {
-            DescriptionFormat::Html => html.to_string(),
-            DescriptionFormat::Markdown => html_to_markdown(html),
-            DescriptionFormat::Plain => html_to_plain(html),
-        }
-    }
-
-    fn parse_compensation(&self, comp_val: &Value) -> Option<Compensation> {
-        let base = comp_val.get("baseSalary")?;
-        let range = base.get("range")?;
-        let min = range.get("min").and_then(|v| v.as_f64());
-        let max = range.get("max").and_then(|v| v.as_f64());
-
-        if min.is_none() && max.is_none() {
+    fn parse_salary_text(text: &str) -> Option<Compensation> {
+        // Try to parse salary strings like "$50,000 - $70,000 a year", "$25 - $35 an hour"
+        let text = text.trim();
+        if text.is_empty() {
             return None;
         }
 
-        let unit = base
-            .get("unitText")
-            .and_then(|v| v.as_str())
-            .unwrap_or("YEAR");
-        let interval = match unit.to_uppercase().as_str() {
-            "HOUR" => CompensationInterval::Hourly,
-            "DAY" => CompensationInterval::Daily,
-            "WEEK" => CompensationInterval::Weekly,
-            "MONTH" => CompensationInterval::Monthly,
-            _ => CompensationInterval::Yearly,
+        let interval = if text.to_lowercase().contains("hour") {
+            CompensationInterval::Hourly
+        } else if text.to_lowercase().contains("day") {
+            CompensationInterval::Daily
+        } else if text.to_lowercase().contains("week") {
+            CompensationInterval::Weekly
+        } else if text.to_lowercase().contains("month") {
+            CompensationInterval::Monthly
+        } else {
+            CompensationInterval::Yearly
         };
 
-        let currency = comp_val
-            .get("currencyCode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("USD")
-            .to_string();
+        // Extract numbers: remove $, commas, K suffix
+        let numbers: Vec<f64> = text
+            .split(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+            .filter_map(|s| {
+                let cleaned = s.replace(',', "");
+                cleaned.parse::<f64>().ok()
+            })
+            .collect();
+
+        if numbers.is_empty() {
+            return None;
+        }
+
+        let (min, max) = if numbers.len() >= 2 {
+            (Some(numbers[0]), Some(numbers[1]))
+        } else {
+            (Some(numbers[0]), None)
+        };
 
         Some(Compensation {
             interval: Some(interval),
             min_amount: min,
             max_amount: max,
-            currency: Some(currency),
+            currency: Some("USD".to_string()),
         })
     }
 
-    fn parse_job(&self, result: &Value, input: &ScraperInput, domain: &str) -> Option<JobPost> {
-        let job = result.get("job")?;
+    fn parse_jobs_from_html(&self, html_str: &str, input: &ScraperInput, domain: &str) -> Vec<JobPost> {
+        let document = Html::parse_document(html_str);
+        let mut jobs = Vec::new();
 
-        let key = job.get("key").and_then(|v| v.as_str())?;
-        let title = job.get("title").and_then(|v| v.as_str()).map(String::from);
-        let company_name = job
-            .get("company")
-            .and_then(|c| c.get("name"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
+        // Try multiple selectors for job cards
+        let card_sel = Selector::parse("div.job_seen_beacon, div.cardOutline, div.result, div.jobsearch-ResultsList div[data-jk]").unwrap();
+        let title_sel = Selector::parse("h2.jobTitle a, h2 a.jcs-JobTitle").unwrap();
+        let title_span_sel = Selector::parse("span[title], span").unwrap();
+        let company_sel = Selector::parse("span[data-testid=\"company-name\"], span.css-1h7lukg, span.companyName, div.company_location span.css-1h7lukg").unwrap();
+        let location_sel = Selector::parse("div[data-testid=\"text-location\"], div.css-1restlb, div.companyLocation, span.companyLocation").unwrap();
+        let salary_sel = Selector::parse("div.salary-snippet-container, div[data-testid=\"attribute_snippet_testid\"], div.salaryOnly, span.estimated-salary, div.metadata.salary-snippet-container, td.resultContent div.salary-snippet-container").unwrap();
+        let date_sel = Selector::parse("span.date, span[data-testid=\"myJobsStateDate\"]").unwrap();
 
-        let description_html = job
-            .get("description")
-            .and_then(|d| d.get("html"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        for card in document.select(&card_sel) {
+            // Extract job key from data-jk attribute (check card and parents)
+            let job_key = card.value().attr("data-jk")
+                .or_else(|| {
+                    // Try to find data-jk on ancestor or child elements
+                    card.select(&Selector::parse("[data-jk]").unwrap())
+                        .next()
+                        .and_then(|e| e.value().attr("data-jk"))
+                })
+                .map(String::from);
 
-        let description = if description_html.is_empty() {
-            None
-        } else {
-            Some(self.format_description(description_html, &input.description_format))
-        };
+            // Title
+            let title_a = card.select(&title_sel).next();
+            let title = title_a
+                .and_then(|a| {
+                    // Try span with title attribute first
+                    a.select(&title_span_sel)
+                        .next()
+                        .map(|span| span.text().collect::<String>().trim().to_string())
+                })
+                .or_else(|| {
+                    title_a.map(|a| a.text().collect::<String>().trim().to_string())
+                })
+                .filter(|t| !t.is_empty());
 
-        let emails = description
-            .as_deref()
-            .map(extract_emails)
-            .unwrap_or_default();
+            if title.is_none() {
+                continue;
+            }
 
-        let job_type = description
-            .as_deref()
-            .map(extract_job_type)
-            .unwrap_or_default();
+            // Job URL from the title link
+            let job_url = title_a
+                .and_then(|a| a.value().attr("href"))
+                .map(|href| {
+                    if href.starts_with("http") {
+                        href.to_string()
+                    } else if let Some(jk) = &job_key {
+                        let base = if domain == "com" {
+                            "https://www.indeed.com".to_string()
+                        } else {
+                            format!("https://{}.indeed.com", domain)
+                        };
+                        format!("{}/viewjob?jk={}", base, jk)
+                    } else {
+                        let base = if domain == "com" {
+                            "https://www.indeed.com".to_string()
+                        } else {
+                            format!("https://{}.indeed.com", domain)
+                        };
+                        format!("{}{}", base, href)
+                    }
+                })
+                .or_else(|| {
+                    job_key.as_ref().map(|jk| {
+                        let base = if domain == "com" {
+                            "https://www.indeed.com".to_string()
+                        } else {
+                            format!("https://{}.indeed.com", domain)
+                        };
+                        format!("{}/viewjob?jk={}", base, jk)
+                    })
+                });
 
-        let loc = job.get("location");
-        let location = loc.map(|l| Location {
-            city: l.get("city").and_then(|v| v.as_str()).map(String::from),
-            state: l.get("state").and_then(|v| v.as_str()).map(String::from),
-            country: input.country.clone(),
-        });
+            // Company
+            let company_name = card
+                .select(&company_sel)
+                .next()
+                .map(|e| e.text().collect::<String>().trim().to_string())
+                .filter(|s| !s.is_empty());
 
-        let compensation = job.get("compensation").and_then(|c| self.parse_compensation(c));
+            // Location
+            let location_text = card
+                .select(&location_sel)
+                .next()
+                .map(|e| e.text().collect::<String>().trim().to_string())
+                .filter(|s| !s.is_empty());
 
-        let date_posted = job
-            .get("datePublished")
-            .and_then(|v| v.as_str())
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+            let location = location_text.map(|loc_str| {
+                let parts: Vec<&str> = loc_str.splitn(2, ',').collect();
+                Location {
+                    city: parts.first().map(|s| s.trim().to_string()),
+                    state: parts.get(1).map(|s| s.trim().to_string()),
+                    country: input.country.clone(),
+                }
+            });
 
-        let job_url = Some(format!("https://{}.indeed.com/viewjob?jk={}", domain, key));
+            // Salary
+            let salary_text = card
+                .select(&salary_sel)
+                .next()
+                .map(|e| e.text().collect::<String>().trim().to_string());
+            let compensation = salary_text.as_deref().and_then(Self::parse_salary_text);
 
-        let job_url_direct = job
-            .get("externalApplyUrl")
-            .and_then(|v| v.as_str())
-            .map(String::from);
+            // Date
+            let _date_text = card
+                .select(&date_sel)
+                .next()
+                .map(|e| e.text().collect::<String>().trim().to_string());
 
-        let (company_rating, company_reviews_count) = job
-            .get("company")
-            .and_then(|c| c.get("companyReviewModel"))
-            .and_then(|r| r.get("ratingsModel"))
-            .map(|rm| {
-                let rating = rm.get("rating").and_then(|v| v.as_f64());
-                let count = rm.get("count").and_then(|v| v.as_u64());
-                (rating, count)
-            })
-            .unwrap_or((None, None));
+            // Use job_key as ID, or generate from URL
+            let id = job_key.or_else(|| {
+                job_url.as_deref().and_then(|u| {
+                    u.split("jk=").nth(1).map(|s| s.split('&').next().unwrap_or(s).to_string())
+                })
+            });
 
-        Some(JobPost {
-            id: Some(key.to_string()),
-            site: Site::Indeed,
-            job_url,
-            job_url_direct,
-            title,
-            company_name,
-            location,
-            description,
-            job_type,
-            compensation,
-            date_posted,
-            emails,
-            is_remote: input.is_remote,
-            company_rating,
-            company_reviews_count,
-            ..Default::default()
-        })
+            jobs.push(JobPost {
+                id,
+                site: Site::Indeed,
+                job_url,
+                title,
+                company_name,
+                location,
+                compensation,
+                is_remote: input.is_remote,
+                ..Default::default()
+            });
+        }
+
+        jobs
     }
 }
 
@@ -245,86 +271,93 @@ impl Scraper for IndeedScraper {
 
         let mut jobs = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
-        let mut cursor: Option<String> = None;
+        let mut offset: u32 = 0;
+
+        // Visit indeed.com first to establish cookies
+        let init_url = if domain == "com" {
+            "https://www.indeed.com/".to_string()
+        } else {
+            format!("https://{}.indeed.com/", domain)
+        };
+        let _ = self
+            .client
+            .get(&init_url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            )
+            .send()
+            .await;
 
         loop {
             if jobs.len() >= input.results_wanted as usize {
                 break;
             }
 
-            let query = self.build_query(input, cursor.as_deref());
+            let url = self.build_url(input, offset, domain);
+            info!("Indeed: fetching {}", url);
 
             let resp = self
                 .client
-                .post(GRAPHQL_URL)
-                .header("Content-Type", "application/json")
+                .get(&url)
                 .header(
                     "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 )
-                .json(&query)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Referer", &init_url)
                 .send()
                 .await
                 .map_err(|e| JobSpyError::Indeed(format!("HTTP request failed: {}", e)))?;
 
             if !resp.status().is_success() {
-                return Err(JobSpyError::Indeed(format!(
-                    "HTTP {} from Indeed API",
-                    resp.status()
-                )));
-            }
-
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|e| JobSpyError::Indeed(format!("Failed to parse response: {}", e)))?;
-
-            let search = match body
-                .get("data")
-                .and_then(|d| d.get("jobSearch"))
-            {
-                Some(s) => s,
-                None => {
-                    warn!("No jobSearch in Indeed response");
-                    break;
+                warn!("Indeed returned HTTP {}", resp.status());
+                if jobs.is_empty() {
+                    return Err(JobSpyError::Indeed(format!(
+                        "HTTP {} from Indeed",
+                        resp.status()
+                    )));
                 }
-            };
-
-            let results = match search.get("results").and_then(|r| r.as_array()) {
-                Some(r) => r,
-                None => break,
-            };
-
-            if results.is_empty() {
                 break;
             }
 
-            for result in results {
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| JobSpyError::Indeed(format!("Failed to read response: {}", e)))?;
+
+            let page_jobs = self.parse_jobs_from_html(&body, input, domain);
+
+            if page_jobs.is_empty() {
+                info!("Indeed: no jobs found on page at offset {}", offset);
+                break;
+            }
+
+            let mut new_count = 0;
+            for job in page_jobs {
                 if jobs.len() >= input.results_wanted as usize {
                     break;
                 }
-
-                if let Some(job) = self.parse_job(result, input, domain) {
-                    if let Some(ref id) = job.id {
-                        if seen_ids.insert(id.clone()) {
-                            jobs.push(job);
-                        }
+                if let Some(ref id) = job.id {
+                    if seen_ids.insert(id.clone()) {
+                        jobs.push(job);
+                        new_count += 1;
                     }
+                } else {
+                    jobs.push(job);
+                    new_count += 1;
                 }
             }
 
-            // Get next cursor
-            cursor = search
-                .get("pageInfo")
-                .and_then(|pi| pi.get("nextCursor"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-
-            if cursor.is_none() {
+            if new_count == 0 {
                 break;
             }
+
+            offset += 10; // Indeed paginates by 10
         }
 
+        info!("Indeed: found {} jobs total", jobs.len());
         Ok(JobResponse { jobs })
     }
 }

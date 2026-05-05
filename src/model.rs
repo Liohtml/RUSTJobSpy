@@ -10,14 +10,18 @@ use strum::{Display, EnumString};
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum Site {
+    #[serde(rename = "linkedin")]
+    #[strum(serialize = "linkedin")]
     LinkedIn,
     #[default]
     Indeed,
+    #[serde(rename = "zip_recruiter")]
     ZipRecruiter,
     Glassdoor,
     Google,
     Bayt,
     Naukri,
+    #[serde(rename = "bd_jobs")]
     #[strum(serialize = "bd_jobs")]
     BDJobs,
 }

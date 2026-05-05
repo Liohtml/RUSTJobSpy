@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use scraper::{Html, Selector};
 use std::collections::HashSet;
+use tracing::{info, warn};
 
 use crate::error::{JobSpyError, Result};
 use crate::model::{Country, JobPost, Location, Site};
@@ -19,119 +20,268 @@ impl BDJobsScraper {
     pub fn new(proxies: Vec<String>) -> Self {
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::limited(5))
             .build()
             .unwrap_or_default();
         Self { client, proxies }
     }
 
-    fn build_url(&self, input: &ScraperInput) -> String {
+    fn build_urls(&self, input: &ScraperInput) -> Vec<String> {
         let term = input
             .search_term
             .as_deref()
             .unwrap_or("")
             .to_string();
 
-        format!(
-            "{}/jobsearch.asp?txtsearch={}",
-            BASE_URL,
-            urlencoding::encode(&term)
-        )
+        vec![
+            // New Angular SPA URL (redirected from old URL)
+            format!(
+                "https://bdjobs.com/h/jobs/?txtsearch={}",
+                urlencoding::encode(&term)
+            ),
+            // Old ASP-based URL
+            format!(
+                "{}/jobsearch.asp?txtsearch={}",
+                BASE_URL,
+                urlencoding::encode(&term)
+            ),
+        ]
     }
 
     fn parse_jobs(&self, html_str: &str, input: &ScraperInput) -> Vec<JobPost> {
         let document = Html::parse_document(html_str);
         let mut jobs = Vec::new();
 
-        // Try multiple card selectors for BDJobs
-        let card_sel =
-            Selector::parse("div.job-list-item, div.norm_job, div[class*='job']").unwrap();
-        let title_sel =
-            Selector::parse("a.job-title-text, h2 a, a[class*='title']").unwrap();
-        let company_sel =
-            Selector::parse(".comp-name-text, span.comp-name, div.comp-name-text").unwrap();
-        let location_sel =
-            Selector::parse(".loction-text, span.loction-text, div.location").unwrap();
-        let skills_sel = Selector::parse(".skills-text span, span.skill-tag").unwrap();
+        // Try multiple strategies for finding job cards on BDJobs
+        // Strategy 1: norm_row divs (older layout)
+        // Strategy 2: job-list-item / job-title-text (newer layout)
+        // Strategy 3: table-based layout
+        // Strategy 4: broad div[class*='job'] catch-all
 
-        for card in document.select(&card_sel) {
-            let title_elem = card.select(&title_sel).next();
-            let title = title_elem
-                .map(|e| e.text().collect::<String>().trim().to_string());
-            let href = title_elem.and_then(|e| e.value().attr("href"));
+        let card_selectors = [
+            "div#topJobsBG div.norm_row",
+            "div.job-list-top",
+            "div.job-list-item",
+            "div.norm_job",
+            "div[class*='job-list']",
+            "div[class*='job_seen']",
+            "table.job-list-table tr",
+        ];
 
-            // Skip if no title
-            if title.is_none() || title.as_deref() == Some("") {
+        let title_selectors = [
+            "a.job-title-text",
+            "div.job-title a",
+            "a[class*='title']",
+            "h2 a",
+            "a.ttl",
+            "td a",
+        ];
+
+        let company_selectors = [
+            "span.comp-name",
+            "a.comp-name",
+            "div.comp-name-text",
+            "span.comp-name-text",
+            "span[class*='comp']",
+            "div.company a",
+        ];
+
+        let location_selectors = [
+            "span.loction-text",
+            "div.loction-text",
+            "span[class*='location']",
+            "div.location",
+            "span.loc",
+        ];
+
+        // Try each card selector until we find matches
+        for card_css in &card_selectors {
+            let card_sel = match Selector::parse(card_css) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+
+            let cards: Vec<_> = document.select(&card_sel).collect();
+            if cards.is_empty() {
                 continue;
             }
 
-            let job_url = href.map(|h| {
-                if h.starts_with("http") {
-                    h.to_string()
-                } else {
-                    format!("{}/{}", BASE_URL, h.trim_start_matches('/'))
+            info!("BDJobs: found {} cards with selector '{}'", cards.len(), card_css);
+
+            for card in cards {
+                let mut title: Option<String> = None;
+                let mut href: Option<String> = None;
+
+                // Try each title selector
+                for title_css in &title_selectors {
+                    if let Ok(sel) = Selector::parse(title_css) {
+                        if let Some(elem) = card.select(&sel).next() {
+                            let text = elem.text().collect::<String>().trim().to_string();
+                            if !text.is_empty() {
+                                title = Some(text);
+                                href = elem.value().attr("href").map(String::from);
+                                break;
+                            }
+                        }
+                    }
                 }
-            });
 
-            let company_name = card
-                .select(&company_sel)
-                .next()
-                .map(|e| e.text().collect::<String>().trim().to_string());
-
-            let location_text = card
-                .select(&location_sel)
-                .next()
-                .map(|e| e.text().collect::<String>().trim().to_string());
-
-            let location = location_text.map(|loc_str| {
-                let parts: Vec<&str> = loc_str.splitn(2, ',').collect();
-                Location {
-                    city: parts.first().map(|s| s.trim().to_string()),
-                    state: parts.get(1).map(|s| s.trim().to_string()),
-                    country: Some(Country::Bangladesh),
+                // If no title found with specific selectors, try any <a> tag
+                if title.is_none() {
+                    if let Ok(sel) = Selector::parse("a") {
+                        for a_elem in card.select(&sel) {
+                            let text = a_elem.text().collect::<String>().trim().to_string();
+                            if !text.is_empty() && text.len() > 5 {
+                                // Skip very short links
+                                title = Some(text);
+                                href = a_elem.value().attr("href").map(String::from);
+                                break;
+                            }
+                        }
+                    }
                 }
-            });
 
-            // Parse skills
-            let skills: Vec<String> = card
-                .select(&skills_sel)
-                .map(|e| e.text().collect::<String>().trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+                if title.is_none() || title.as_deref() == Some("") {
+                    continue;
+                }
 
-            let skills = if skills.is_empty() {
-                None
-            } else {
-                Some(skills)
-            };
-
-            // Generate ID from URL or title
-            let id = job_url
-                .as_deref()
-                .map(|u| {
-                    u.split('/').rfind(|s| !s.is_empty())
-                        .unwrap_or("unknown")
-                        .to_string()
-                })
-                .or_else(|| {
-                    title.as_deref().map(|t| {
-                        t.chars()
-                            .filter(|c| c.is_alphanumeric() || *c == '-')
-                            .collect::<String>()
-                            .to_lowercase()
-                    })
+                let job_url = href.map(|h| {
+                    if h.starts_with("http") {
+                        h.to_string()
+                    } else {
+                        format!("{}/{}", BASE_URL, h.trim_start_matches('/'))
+                    }
                 });
 
-            jobs.push(JobPost {
-                id,
-                site: Site::BDJobs,
-                job_url,
-                title,
-                company_name,
-                location,
-                skills,
-                is_remote: input.is_remote,
-                ..Default::default()
-            });
+                // Company
+                let mut company_name: Option<String> = None;
+                for comp_css in &company_selectors {
+                    if let Ok(sel) = Selector::parse(comp_css) {
+                        if let Some(elem) = card.select(&sel).next() {
+                            let text = elem.text().collect::<String>().trim().to_string();
+                            if !text.is_empty() {
+                                company_name = Some(text);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Location
+                let mut location_text: Option<String> = None;
+                for loc_css in &location_selectors {
+                    if let Ok(sel) = Selector::parse(loc_css) {
+                        if let Some(elem) = card.select(&sel).next() {
+                            let text = elem.text().collect::<String>().trim().to_string();
+                            if !text.is_empty() {
+                                location_text = Some(text);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let location = location_text.map(|loc_str| {
+                    let parts: Vec<&str> = loc_str.splitn(2, ',').collect();
+                    Location {
+                        city: parts.first().map(|s| s.trim().to_string()),
+                        state: parts.get(1).map(|s| s.trim().to_string()),
+                        country: Some(Country::Bangladesh),
+                    }
+                });
+
+                // Generate ID from URL or title
+                let id = job_url
+                    .as_deref()
+                    .map(|u| {
+                        u.split('/')
+                            .rfind(|s| !s.is_empty())
+                            .unwrap_or("unknown")
+                            .to_string()
+                    })
+                    .or_else(|| {
+                        title.as_deref().map(|t| {
+                            t.chars()
+                                .filter(|c| c.is_alphanumeric() || *c == '-')
+                                .collect::<String>()
+                                .to_lowercase()
+                        })
+                    });
+
+                jobs.push(JobPost {
+                    id,
+                    site: Site::BDJobs,
+                    job_url,
+                    title,
+                    company_name,
+                    location,
+                    is_remote: input.is_remote,
+                    ..Default::default()
+                });
+            }
+
+            // If we found jobs with this selector, don't try others
+            if !jobs.is_empty() {
+                break;
+            }
+        }
+
+        // If no structured cards found, log the HTML structure for debugging
+        if jobs.is_empty() {
+            // Log top-level structure to help diagnose
+            let body_sel = Selector::parse("body").unwrap();
+            if let Some(body) = document.select(&body_sel).next() {
+                let children: Vec<String> = body
+                    .children()
+                    .filter_map(|child| {
+                        child.value().as_element().map(|e| {
+                            let tag = e.name();
+                            let id = e.attr("id").unwrap_or("");
+                            let class = e.attr("class").unwrap_or("");
+                            format!("<{} id=\"{}\" class=\"{}\">", tag, id, class)
+                        })
+                    })
+                    .take(20)
+                    .collect();
+                warn!(
+                    "BDJobs: no jobs found. Top-level HTML structure: {:?}",
+                    children
+                );
+            }
+
+            // Also try a very broad fallback: any anchor with "jobdetail" in href
+            if let Ok(sel) = Selector::parse("a[href*='jobdetail'], a[href*='JobDetail']") {
+                for a_elem in document.select(&sel) {
+                    let text = a_elem.text().collect::<String>().trim().to_string();
+                    let href = a_elem.value().attr("href").map(String::from);
+                    if !text.is_empty() {
+                        let job_url = href.map(|h| {
+                            if h.starts_with("http") {
+                                h
+                            } else {
+                                format!("{}/{}", BASE_URL, h.trim_start_matches('/'))
+                            }
+                        });
+                        let id = job_url.as_deref().map(|u| {
+                            u.split('/')
+                                .rfind(|s| !s.is_empty())
+                                .unwrap_or("unknown")
+                                .to_string()
+                        });
+                        jobs.push(JobPost {
+                            id,
+                            site: Site::BDJobs,
+                            job_url,
+                            title: Some(text),
+                            is_remote: input.is_remote,
+                            ..Default::default()
+                        });
+                    }
+                }
+                if !jobs.is_empty() {
+                    info!("BDJobs: found {} jobs via href fallback", jobs.len());
+                }
+            }
         }
 
         jobs
@@ -141,31 +291,61 @@ impl BDJobsScraper {
 #[async_trait]
 impl Scraper for BDJobsScraper {
     async fn scrape(&self, input: &ScraperInput) -> Result<JobResponse> {
-        let url = self.build_url(input);
+        let urls = self.build_urls(input);
+        let mut body = String::new();
+        let mut last_error = None;
 
-        let resp = self
-            .client
-            .get(&url)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            )
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .send()
-            .await
-            .map_err(|e| JobSpyError::BDJobs(format!("HTTP request failed: {}", e)))?;
+        for url in &urls {
+            info!("BDJobs: trying {}", url);
 
-        if !resp.status().is_success() {
-            return Err(JobSpyError::BDJobs(format!(
-                "HTTP {} from BDJobs",
-                resp.status()
-            )));
+            let result = self
+                .client
+                .get(url)
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                )
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .send()
+                .await;
+
+            match result {
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.text().await {
+                        Ok(text) if !text.is_empty() => {
+                            info!("BDJobs: received {} bytes from {}", text.len(), url);
+                            body = text;
+                            break;
+                        }
+                        Ok(_) => {
+                            info!("BDJobs: empty response from {}", url);
+                            continue;
+                        }
+                        Err(e) => {
+                            last_error = Some(format!("Failed to read response: {}", e));
+                            continue;
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    info!("BDJobs: HTTP {} from {}", resp.status(), url);
+                    last_error = Some(format!("HTTP {} from BDJobs", resp.status()));
+                    continue;
+                }
+                Err(e) => {
+                    info!("BDJobs: request failed for {}: {}", url, e);
+                    last_error = Some(format!("HTTP request failed: {}", e));
+                    continue;
+                }
+            }
         }
 
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| JobSpyError::BDJobs(format!("Failed to read response: {}", e)))?;
+        if body.is_empty() {
+            return Err(JobSpyError::BDJobs(
+                last_error.unwrap_or_else(|| "All BDJobs URLs returned empty responses".to_string())
+            ));
+        }
 
         let all_jobs = self.parse_jobs(&body, input);
 
@@ -185,6 +365,7 @@ impl Scraper for BDJobsScraper {
             }
         }
 
+        info!("BDJobs: returning {} jobs", deduped_jobs.len());
         Ok(JobResponse { jobs: deduped_jobs })
     }
 }

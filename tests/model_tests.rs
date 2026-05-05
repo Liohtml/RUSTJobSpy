@@ -5,7 +5,7 @@ use rustjobspy::model::*;
 #[test]
 fn test_site_display() {
     assert_eq!(Site::Indeed.to_string(), "indeed");
-    assert_eq!(Site::LinkedIn.to_string(), "linked_in");
+    assert_eq!(Site::LinkedIn.to_string(), "linkedin");
     assert_eq!(Site::ZipRecruiter.to_string(), "zip_recruiter");
     assert_eq!(Site::BDJobs.to_string(), "bd_jobs");
 }
@@ -13,7 +13,7 @@ fn test_site_display() {
 #[test]
 fn test_site_from_str() {
     assert_eq!(Site::from_str("indeed").unwrap(), Site::Indeed);
-    assert_eq!(Site::from_str("linked_in").unwrap(), Site::LinkedIn);
+    assert_eq!(Site::from_str("linkedin").unwrap(), Site::LinkedIn);
     assert_eq!(Site::from_str("zip_recruiter").unwrap(), Site::ZipRecruiter);
 }
 

@@ -134,6 +134,7 @@ impl LinkedInScraper {
             Selector::parse("div.base-card, li.result-card, div.base-search-card").unwrap();
         let title_sel = Selector::parse("h3.base-search-card__title").unwrap();
         let company_sel = Selector::parse("h4.base-search-card__subtitle").unwrap();
+        let company_link_sel = Selector::parse("h4.base-search-card__subtitle a").unwrap();
         let location_sel = Selector::parse("span.job-search-card__location").unwrap();
         let link_sel = Selector::parse("a.base-card__full-link").unwrap();
         let time_sel = Selector::parse("time[datetime]").unwrap();
@@ -148,6 +149,12 @@ impl LinkedInScraper {
                 .select(&company_sel)
                 .next()
                 .map(|e| e.text().collect::<String>().trim().to_string());
+
+            let company_url = card
+                .select(&company_link_sel)
+                .next()
+                .and_then(|e| e.value().attr("href"))
+                .map(|u| u.split('?').next().unwrap_or(u).to_string());
 
             let location_text = card
                 .select(&location_sel)
@@ -171,7 +178,9 @@ impl LinkedInScraper {
                 .and_then(Self::extract_job_id);
 
             let location = location_text.map(|loc_str| {
-                let parts: Vec<&str> = loc_str.splitn(2, ',').collect();
+                // LinkedIn locations may use ", " or other separators; some have
+                // "City, State, Country" or "City Metropolitan Area"
+                let parts: Vec<&str> = loc_str.splitn(2, |c: char| c == ',' || c == '\u{2013}' || c == '-').collect();
                 Location {
                     city: parts.first().map(|s| s.trim().to_string()),
                     state: parts.get(1).map(|s| s.trim().to_string()),
@@ -192,6 +201,7 @@ impl LinkedInScraper {
                 job_url,
                 title,
                 company_name,
+                company_url,
                 location,
                 date_posted,
                 is_remote,

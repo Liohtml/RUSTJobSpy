@@ -12,7 +12,7 @@ use crate::model::{
 use crate::scraper_trait::{JobResponse, Scraper, ScraperInput};
 use crate::util::{extract_emails, extract_job_type, html_to_markdown, html_to_plain};
 
-const API_URL: &str = "https://api.ziprecruiter.com/jobs-app/jobs";
+const API_URL: &str = "https://www.ziprecruiter.com/jobs-search";
 
 pub struct ZipRecruiterScraper {
     client: Client,
@@ -205,6 +205,7 @@ impl Scraper for ZipRecruiterScraper {
                     "User-Agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                 )
+                .header("Accept", "application/json")
                 .query(&params)
                 .send()
                 .await
