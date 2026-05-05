@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use tracing::{info, warn};
 
+use crate::browser::try_browser;
 use crate::error::{JobSpyError, Result};
 use crate::model::{
     Compensation, CompensationInterval, Country, DescriptionFormat, JobPost, JobType, Location,
@@ -374,11 +375,21 @@ impl NaukriScraper {
             let resp = self
                 .client
                 .get("https://www.naukri.com/jobapi/v3/search")
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
                 .header("Accept", "application/json")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Accept-Encoding", "gzip, deflate, br")
                 .header("appid", "109")
                 .header("systemid", "Naukri")
                 .header("gid", "LOCATION,INDUSTRY,EDUCATION,FAREA_ROLE")
+                .header("sec-ch-ua", "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+                .header("sec-ch-ua-mobile", "?0")
+                .header("sec-ch-ua-platform", "\"Windows\"")
+                .header("sec-fetch-dest", "empty")
+                .header("sec-fetch-mode", "cors")
+                .header("sec-fetch-site", "same-origin")
+                .header("Referer", "https://www.naukri.com/")
+                .header("Cache-Control", "max-age=0")
                 .query(&params)
                 .send()
                 .await
@@ -579,12 +590,19 @@ impl Scraper for NaukriScraper {
             let resp = self
                 .client
                 .get(&url)
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                )
-                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
                 .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Accept-Encoding", "gzip, deflate, br")
+                .header("sec-ch-ua", "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+                .header("sec-ch-ua-mobile", "?0")
+                .header("sec-ch-ua-platform", "\"Windows\"")
+                .header("sec-fetch-dest", "document")
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-site", "none")
+                .header("sec-fetch-user", "?1")
+                .header("Upgrade-Insecure-Requests", "1")
+                .header("Cache-Control", "max-age=0")
                 .header("Referer", "https://www.naukri.com/")
                 .send()
                 .await
@@ -636,6 +654,38 @@ impl Scraper for NaukriScraper {
             }
 
             page += 1;
+        }
+
+        // Browser fallback: if no jobs found via HTTP or HTML, try headless Chrome
+        if all_jobs.is_empty() {
+            info!("Naukri: no jobs found, falling back to headless browser");
+            let browser_url = self.build_url(input, 1);
+            let input_clone = input.clone();
+            let browser_result = tokio::task::spawn_blocking(move || {
+                let browser = try_browser()?;
+                browser.fetch_rendered_html(
+                    &browser_url,
+                    Some("article.jobTuple, div.srp-jobtuple-wrapper"),
+                    5,
+                ).ok()
+            }).await;
+
+            if let Ok(Some(html)) = browser_result {
+                let page_jobs = self.parse_jobs_from_json(&html, &input_clone);
+                info!("Naukri: browser fallback found {} jobs", page_jobs.len());
+                for job in page_jobs {
+                    if all_jobs.len() >= input_clone.results_wanted as usize {
+                        break;
+                    }
+                    if let Some(ref id) = job.id {
+                        if seen_ids.insert(id.clone()) {
+                            all_jobs.push(job);
+                        }
+                    } else {
+                        all_jobs.push(job);
+                    }
+                }
+            }
         }
 
         info!("Naukri: found {} jobs total", all_jobs.len());

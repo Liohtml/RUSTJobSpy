@@ -5,6 +5,7 @@ use scraper::{Html, Selector};
 use std::collections::HashSet;
 use tracing::{info, warn};
 
+use crate::browser::try_browser;
 use crate::error::{JobSpyError, Result};
 use crate::model::{Country, JobPost, Location, Site};
 use crate::scraper_trait::{JobResponse, Scraper, ScraperInput};
@@ -36,15 +37,15 @@ impl BDJobsScraper {
             .to_string();
 
         vec![
-            // New Angular SPA URL (redirected from old URL)
+            // Old ASP-based URL (non-SPA, more likely to have parseable HTML)
             format!(
-                "https://bdjobs.com/h/jobs/?txtsearch={}",
+                "{}/jobsearch.asp?txtsearch={}&Atea=&Atea1=&Loc=&QF=&Exp=&JP=&SP=&Salaryr=&age=&I=&fcat=&SL=&sft=&chbJobNature=&Degree=&CSID=",
+                BASE_URL,
                 urlencoding::encode(&term)
             ),
-            // Old ASP-based URL
+            // New Angular SPA URL (fallback)
             format!(
-                "{}/jobsearch.asp?txtsearch={}",
-                BASE_URL,
+                "https://bdjobs.com/h/jobs/?txtsearch={}",
                 urlencoding::encode(&term)
             ),
         ]
@@ -303,12 +304,19 @@ impl Scraper for BDJobsScraper {
             let result = self
                 .client
                 .get(url)
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                )
-                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
                 .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Accept-Encoding", "gzip, deflate, br")
+                .header("sec-ch-ua", "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+                .header("sec-ch-ua-mobile", "?0")
+                .header("sec-ch-ua-platform", "\"Windows\"")
+                .header("sec-fetch-dest", "document")
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-site", "none")
+                .header("sec-fetch-user", "?1")
+                .header("Upgrade-Insecure-Requests", "1")
+                .header("Cache-Control", "max-age=0")
                 .send()
                 .await;
 
@@ -364,6 +372,42 @@ impl Scraper for BDJobsScraper {
                 }
             } else {
                 deduped_jobs.push(job);
+            }
+        }
+
+        // Browser fallback: BDJobs is an Angular SPA, HTTP often returns no job data
+        if deduped_jobs.is_empty() {
+            info!("BDJobs: no jobs from HTTP, falling back to headless browser");
+            let term = input.search_term.as_deref().unwrap_or("").to_string();
+            let input_clone = input.clone();
+            let browser_result = tokio::task::spawn_blocking(move || {
+                let browser = try_browser()?;
+                let browser_url = format!(
+                    "https://bdjobs.com/h/jobs/?txtsearch={}",
+                    urlencoding::encode(&term)
+                );
+                browser.fetch_rendered_html(
+                    &browser_url,
+                    Some("a[href*=\"jobdetail\"], a[href*=\"JobDetail\"], div.serp-result, div.featured-job-circular, div[class*=\"job\"]"),
+                    12, // Angular is very slow to render
+                ).ok()
+            }).await;
+
+            if let Ok(Some(html)) = browser_result {
+                let browser_jobs = self.parse_jobs(&html, &input_clone);
+                info!("BDJobs: browser fallback found {} jobs", browser_jobs.len());
+                for job in browser_jobs {
+                    if deduped_jobs.len() >= input_clone.results_wanted as usize {
+                        break;
+                    }
+                    if let Some(ref id) = job.id {
+                        if seen_ids.insert(id.clone()) {
+                            deduped_jobs.push(job);
+                        }
+                    } else {
+                        deduped_jobs.push(job);
+                    }
+                }
             }
         }
 

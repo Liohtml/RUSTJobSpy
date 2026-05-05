@@ -3,10 +3,12 @@ use chrono::Utc;
 use rquest::header::USER_AGENT;
 use rquest::Client;
 use rquest_util::Emulation;
+use scraper::{Html, Selector};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use tracing::warn;
+use tracing::{info, warn};
 
+use crate::browser::try_browser;
 use crate::error::{JobSpyError, Result};
 use crate::model::{
     Compensation, CompensationInterval, Country, DescriptionFormat, JobPost, JobType, Location,
@@ -66,10 +68,19 @@ impl GlassdoorScraper {
         let resp = self
             .client
             .get(&init_url)
-            .header(
-                USER_AGENT,
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            )
+            .header(USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept-Encoding", "gzip, deflate, br")
+            .header("sec-ch-ua", "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+            .header("sec-ch-ua-mobile", "?0")
+            .header("sec-ch-ua-platform", "\"Windows\"")
+            .header("sec-fetch-dest", "document")
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-site", "none")
+            .header("sec-fetch-user", "?1")
+            .header("Upgrade-Insecure-Requests", "1")
+            .header("Cache-Control", "max-age=0")
             .send()
             .await
             .map_err(|e| JobSpyError::Glassdoor(format!("CSRF init failed: {}", e)))?;
@@ -134,6 +145,82 @@ impl GlassdoorScraper {
             },
             "query": "query JobSearchQuery($keyword: String, $locationId: Int, $locationType: LocationTypeEnum, $locationName: String, $numPerPage: Int, $pageCursor: String, $filterParams: FilterParamsInput, $seoUrl: Boolean) { jobListings(contextHolder: { searchParams: { keyword: $keyword, locationId: $locationId, locationType: $locationType, locationName: $locationName, numPerPage: $numPerPage, pageCursor: $pageCursor, filterParams: $filterParams, seoUrl: $seoUrl } }) { jobListings { jobview { header { jobTitle ageInDays } job { description listingId jobSource } overview { shortName } map { cityName stateAbbreviation } compensation { payHigh payLow payPeriod } } } totalJobsCount paginationCursors { cursor pageNumber } } }"
         })
+    }
+
+    /// Parse jobs from rendered HTML (browser fallback)
+    fn parse_jobs_from_rendered_html(&self, html_str: &str, input: &ScraperInput, domain: &str) -> Vec<JobPost> {
+        let document = Html::parse_document(html_str);
+        let mut jobs = Vec::new();
+
+        let card_sel = Selector::parse(
+            "li[data-test=\"jobListing\"], div[class*=\"JobsList_jobListItem\"], li[class*=\"JobsList\"]"
+        ).unwrap();
+        let title_sel = Selector::parse(
+            "a[data-test=\"job-title\"], a[class*=\"JobCard_jobTitle\"], a[class*=\"jobTitle\"]"
+        ).unwrap();
+        let company_sel = Selector::parse(
+            "span[data-test=\"emp-name\"], span[class*=\"EmployerProfile_compactEmployerName\"], span[class*=\"companyName\"]"
+        ).unwrap();
+        let location_sel = Selector::parse(
+            "span[data-test=\"emp-location\"], span[class*=\"JobCard_location\"], span[class*=\"location\"]"
+        ).unwrap();
+        let salary_sel = Selector::parse(
+            "span[class*=\"JobCard_salaryEstimate\"], span[data-test=\"detailSalary\"], div[class*=\"salary\"]"
+        ).unwrap();
+
+        for card in document.select(&card_sel) {
+            let title = card.select(&title_sel).next()
+                .map(|e| e.text().collect::<String>().trim().to_string())
+                .filter(|t| !t.is_empty());
+
+            if title.is_none() {
+                continue;
+            }
+
+            let job_url = card.select(&title_sel).next()
+                .and_then(|e| e.value().attr("href"))
+                .map(|h| {
+                    if h.starts_with("http") { h.to_string() }
+                    else { format!("https://{}{}", domain, h) }
+                });
+
+            let company_name = card.select(&company_sel).next()
+                .map(|e| e.text().collect::<String>().trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let location_text = card.select(&location_sel).next()
+                .map(|e| e.text().collect::<String>().trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let location = location_text.map(|loc_str| {
+                let parts: Vec<&str> = loc_str.splitn(2, ',').collect();
+                Location {
+                    city: parts.first().map(|s| s.trim().to_string()),
+                    state: parts.get(1).map(|s| s.trim().to_string()),
+                    country: input.country.clone(),
+                }
+            });
+
+            let _salary_text = card.select(&salary_sel).next()
+                .map(|e| e.text().collect::<String>().trim().to_string());
+
+            let id = job_url.as_deref()
+                .and_then(|u| u.split("jl=").last().or_else(|| u.split('/').last()))
+                .map(String::from);
+
+            jobs.push(JobPost {
+                id,
+                site: Site::Glassdoor,
+                job_url,
+                title,
+                company_name,
+                location,
+                is_remote: input.is_remote,
+                ..Default::default()
+            });
+        }
+
+        jobs
     }
 
     fn parse_job(&self, listing: &Value, input: &ScraperInput, domain: &str) -> Option<JobPost> {
@@ -257,11 +344,20 @@ impl Scraper for GlassdoorScraper {
             let resp = self
                 .client
                 .post(&graph_url)
-                .header(
-                    USER_AGENT,
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                )
+                .header(USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
                 .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Accept-Encoding", "gzip, deflate, br")
+                .header("sec-ch-ua", "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+                .header("sec-ch-ua-mobile", "?0")
+                .header("sec-ch-ua-platform", "\"Windows\"")
+                .header("sec-fetch-dest", "empty")
+                .header("sec-fetch-mode", "cors")
+                .header("sec-fetch-site", "same-origin")
+                .header("Origin", format!("https://{}", domain))
+                .header("Referer", format!("https://{}/Job/jobs.htm", domain))
+                .header("Cache-Control", "max-age=0")
                 .json(&query)
                 .send()
                 .await
@@ -307,6 +403,41 @@ impl Scraper for GlassdoorScraper {
             // Glassdoor typically maxes out at ~30 pages
             if page > 30 {
                 break;
+            }
+        }
+
+        // Browser fallback: if HTTP/GraphQL approach returned no jobs, try headless Chrome
+        if jobs.is_empty() {
+            info!("Glassdoor: no jobs from API, falling back to headless browser");
+            let search_url = format!(
+                "https://{}/Job/jobs.htm?sc.keyword={}",
+                domain,
+                urlencoding::encode(input.search_term.as_deref().unwrap_or(""))
+            );
+            let browser_result = tokio::task::spawn_blocking(move || {
+                let browser = try_browser()?;
+                browser.fetch_rendered_html(
+                    &search_url,
+                    Some("li[data-test=\"jobListing\"], div[class*=\"JobsList_jobListItem\"]"),
+                    5,
+                ).ok()
+            }).await;
+
+            if let Ok(Some(html)) = browser_result {
+                let browser_jobs = self.parse_jobs_from_rendered_html(&html, input, domain);
+                info!("Glassdoor: browser fallback found {} jobs", browser_jobs.len());
+                for job in browser_jobs {
+                    if jobs.len() >= input.results_wanted as usize {
+                        break;
+                    }
+                    if let Some(ref id) = job.id {
+                        if seen_ids.insert(id.clone()) {
+                            jobs.push(job);
+                        }
+                    } else {
+                        jobs.push(job);
+                    }
+                }
             }
         }
 

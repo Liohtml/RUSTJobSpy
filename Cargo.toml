@@ -25,6 +25,7 @@ rand = "0.8"
 async-trait = "0.1"
 strum = { version = "0.26", features = ["derive"] }
 urlencoding = "2"
+headless_chrome = "1"
 
 [dev-dependencies]
 tokio-test = "0.4"

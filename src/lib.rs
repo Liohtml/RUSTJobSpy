@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod error;
 pub mod model;
 pub mod scraper_trait;
