@@ -1,0 +1,29 @@
+[package]
+name = "rustjobspy"
+version = "0.1.0"
+edition = "2021"
+description = "A Rust port of JobSpy — concurrent job board scraper"
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json", "cookies"] }
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+csv = "1"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+html2md = "0.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+rand = "0.8"
+async-trait = "0.1"
+strum = { version = "0.26", features = ["derive"] }
+urlencoding = "2"
+
+[dev-dependencies]
+tokio-test = "0.4"
