@@ -8,8 +8,10 @@ use strum::{Display, EnumString};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString)]
 #[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum Site {
     LinkedIn,
+    #[default]
     Indeed,
     ZipRecruiter,
     Glassdoor,
@@ -20,11 +22,6 @@ pub enum Site {
     BDJobs,
 }
 
-impl Default for Site {
-    fn default() -> Self {
-        Site::Indeed
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString)]
 #[strum(serialize_all = "lowercase")]
@@ -59,17 +56,14 @@ pub enum CompensationInterval {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString)]
 #[strum(serialize_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum DescriptionFormat {
+    #[default]
     Markdown,
     Html,
     Plain,
 }
 
-impl Default for DescriptionFormat {
-    fn default() -> Self {
-        DescriptionFormat::Markdown
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString)]
 #[strum(serialize_all = "snake_case")]
